@@ -1,0 +1,158 @@
+name: CI/CD Innovatech EKS
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  AWS_REGION: ${{ secrets.AWS_REGION }}
+  ECR_REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ secrets.AWS_REGION }}.amazonaws.com
+  EKS_CLUSTER_NAME: ${{ secrets.EKS_CLUSTER_NAME }}
+  EKS_NAMESPACE: ${{ secrets.EKS_NAMESPACE }}
+  IMAGE_TAG: ${{ github.sha }}
+
+jobs:
+  # ── 1. Build & Push a Amazon ECR ───────────────────────────────────────────
+  build-and-push:
+    name: Build & Push to ECR
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login a Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build & push project-service
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: backend/project-service/Dockerfile
+          push: true
+          tags: |
+            ${{ env.ECR_REGISTRY }}/innovatech-project-service:${{ env.IMAGE_TAG }}
+            ${{ env.ECR_REGISTRY }}/innovatech-project-service:eks-latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build & push resource-service
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: backend/resource-service/Dockerfile
+          push: true
+          tags: |
+            ${{ env.ECR_REGISTRY }}/innovatech-resource-service:${{ env.IMAGE_TAG }}
+            ${{ env.ECR_REGISTRY }}/innovatech-resource-service:eks-latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build & push analytics-service
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: backend/analytics-service/Dockerfile
+          push: true
+          tags: |
+            ${{ env.ECR_REGISTRY }}/innovatech-analytics-service:${{ env.IMAGE_TAG }}
+            ${{ env.ECR_REGISTRY }}/innovatech-analytics-service:eks-latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build & push api-gateway
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: backend/api-gateway/Dockerfile
+          push: true
+          tags: |
+            ${{ env.ECR_REGISTRY }}/innovatech-api-gateway:${{ env.IMAGE_TAG }}
+            ${{ env.ECR_REGISTRY }}/innovatech-api-gateway:eks-latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build & push frontend
+        uses: docker/build-push-action@v5
+        with:
+          context: frontend
+          file: frontend/Dockerfile
+          push: true
+          tags: |
+            ${{ env.ECR_REGISTRY }}/innovatech-frontend:${{ env.IMAGE_TAG }}
+            ${{ env.ECR_REGISTRY }}/innovatech-frontend:eks-latest
+          build-args: |
+            NEXT_PUBLIC_API_URL=http://api-gateway-service:9000
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ── 2. Deploy en Amazon EKS ─────────────────────────────────────────────────
+  deploy:
+    name: Deploy to EKS
+    runs-on: ubuntu-latest
+    needs: build-and-push
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Conectar kubectl al clúster EKS
+        run: aws eks update-kubeconfig --region ${{ env.AWS_REGION }} --name ${{ env.EKS_CLUSTER_NAME }}
+
+      - name: Aplicar namespace y StorageClass
+        run: |
+          kubectl apply -f k8s/namespace.yaml
+          kubectl apply -f k8s/storageclass.yaml
+
+      - name: Crear/actualizar Secrets de la app (desde GitHub Secrets, nunca en texto plano en el repo)
+        run: |
+          kubectl create secret generic db-credentials \
+            --from-literal=postgres-password="${{ secrets.DB_PASSWORD }}" \
+            -n ${{ env.EKS_NAMESPACE }} --dry-run=client -o yaml | kubectl apply -f -
+          kubectl create secret generic jwt-secret \
+            --from-literal=jwt-secret="${{ secrets.JWT_SECRET }}" \
+            -n ${{ env.EKS_NAMESPACE }} --dry-run=client -o yaml | kubectl apply -f -
+
+      - name: Aplicar manifiestos (DBs, Services, HPA)
+        run: kubectl apply -f k8s/
+
+      - name: Actualizar imagen de cada Deployment a la versión recién construida
+        run: |
+          kubectl set image deployment/project-service project-service=${{ env.ECR_REGISTRY }}/innovatech-project-service:${{ env.IMAGE_TAG }} -n ${{ env.EKS_NAMESPACE }}
+          kubectl set image deployment/resource-service resource-service=${{ env.ECR_REGISTRY }}/innovatech-resource-service:${{ env.IMAGE_TAG }} -n ${{ env.EKS_NAMESPACE }}
+          kubectl set image deployment/analytics-service analytics-service=${{ env.ECR_REGISTRY }}/innovatech-analytics-service:${{ env.IMAGE_TAG }} -n ${{ env.EKS_NAMESPACE }}
+          kubectl set image deployment/api-gateway api-gateway=${{ env.ECR_REGISTRY }}/innovatech-api-gateway:${{ env.IMAGE_TAG }} -n ${{ env.EKS_NAMESPACE }}
+          kubectl set image deployment/frontend frontend=${{ env.ECR_REGISTRY }}/innovatech-frontend:${{ env.IMAGE_TAG }} -n ${{ env.EKS_NAMESPACE }}
+
+      - name: Esperar a que el rollout termine correctamente
+        run: |
+          kubectl rollout status deployment/project-service -n ${{ env.EKS_NAMESPACE }} --timeout=180s
+          kubectl rollout status deployment/resource-service -n ${{ env.EKS_NAMESPACE }} --timeout=180s
+          kubectl rollout status deployment/analytics-service -n ${{ env.EKS_NAMESPACE }} --timeout=180s
+          kubectl rollout status deployment/api-gateway -n ${{ env.EKS_NAMESPACE }} --timeout=180s
+          kubectl rollout status deployment/frontend -n ${{ env.EKS_NAMESPACE }} --timeout=180s
+
+      - name: Resumen del despliegue
+        run: |
+          echo "### Pods" >> $GITHUB_STEP_SUMMARY
+          kubectl get pods -n ${{ env.EKS_NAMESPACE }} >> $GITHUB_STEP_SUMMARY
+          echo "### Servicios" >> $GITHUB_STEP_SUMMARY
+          kubectl get svc -n ${{ env.EKS_NAMESPACE }} >> $GITHUB_STEP_SUMMARY
