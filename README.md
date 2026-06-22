@@ -51,3 +51,5 @@ Se validó el flujo completo end-to-end con una operación de negocio real, no s
    - El proyecto creado **siguió disponible sin pérdida de datos**, porque la información vive en el volumen persistente (PVC) de PostgreSQL y no en la memoria del pod.
 
 Esto confirma la comunicación correcta Frontend → API Gateway → Microservicio → Base de datos, y que el sistema tolera la pérdida de un pod sin afectar los datos ni la disponibilidad del servicio.
+
+...
