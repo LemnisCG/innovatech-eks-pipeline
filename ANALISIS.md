@@ -83,3 +83,5 @@ Se observó (de forma repetida, no una sola vez) que **EKS Auto Mode concentra l
 ## 5. Conclusión técnica
 
 El pipeline demostró ser **funcionalmente correcto y resiliente al diagnóstico**: los 3 fallos reales encontrados durante su construcción fueron de configuración (estructura de carpetas, credenciales), no de lógica del pipeline en sí, y todos quedaron resueltos con la corrida exitosa final en ~6m30s de extremo a extremo (build de 5 imágenes + deploy verificado con `rollout status`). El hallazgo más relevante para producción real es el **desbalance de carga entre nodos**, detectado con datos reales de `kubectl top nodes` en más de una ocasión — confirma que, si bien el autoscaling de pods (HPA) funciona correctamente, falta una política de distribución a nivel de nodo para aprovechar el clúster de forma pareja.
+
+---
